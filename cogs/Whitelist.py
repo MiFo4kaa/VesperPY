@@ -1,199 +1,126 @@
 import asyncio
-from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from pathlib import Path
+import logging
 import re
 
-import aiomysql
 import disnake
 from disnake.ext import commands
-import aiohttp
-import yaml
 
+from core.config import load_main_config, resolve_path
+from core.database import Database
+from core.http import api_whitelist_add
 
-# ==========================================
-# КОНФИГУРАЦИЯ
-# ==========================================
-def loadMainConfig() -> dict:
-    configPath = Path("config.yaml")
-    if not configPath.exists():
-        raise FileNotFoundError("Файл config.yaml не найден.")
-    with open(configPath, "r", encoding="utf-8") as f:
-        return yaml.safe_load(f) or {}
+logger = logging.getLogger("vesper.whitelist")
 
+NICK_PATTERN = re.compile(r"^[A-Za-z0-9_]{3,16}$")
 
-mainConfig = loadMainConfig()
+mainConfig = load_main_config()
 cogConfig = mainConfig.get("whitelist", {})
 
 
 class Config:
     ADMIN_USER_ID = mainConfig.get("admin_user_id")
-    GUILD_ID = mainConfig.get("guild_id")
+    GUILD_ID = mainConfig.get("guild_id", 947609711845462116)
     REVIEW_CHANNEL_ID = cogConfig.get("review_channel_id")
+    HELP_CHANNEL_ID = cogConfig.get("help_channel_id", 1372989355970265270)
 
-    # Роли
     rolesConfig = cogConfig.get("roles", {})
     ROLE_APPLICATION_SUBMITTED = rolesConfig.get("application_submitted")
     ROLE_WHITELISTED = rolesConfig.get("whitelisted")
     ROLE_UNVERIFIED = rolesConfig.get("unverified")
     MODERATOR_ROLE_ID = mainConfig.get("moderator_role_id")
 
-    # HTTP API VesperBridge
-    apiConfig = mainConfig.get("api", {})
-    API_HOST = apiConfig.get("host", "127.0.0.1")
-    API_PORT = int(apiConfig.get("port", 8080))
-    API_TOKEN = apiConfig.get("token", "")
-    API_BASE_URL = f"http://{API_HOST}:{API_PORT}"
-
-    # MySQL Конфигурация
-    mysqlConfig = mainConfig.get("mysql", {})
-    DB_HOST = mysqlConfig.get("host", "127.0.0.1")
-    DB_PORT = int(mysqlConfig.get("port", 3306))
-    DB_USER = mysqlConfig.get("user", "root")
-    DB_PASSWORD = str(mysqlConfig.get("password", ""))
-    DB_NAME = mysqlConfig.get("database", "vespera_db")
-
-    # Ассеты
     filesConfig = mainConfig.get("files", {})
-    ASSETS_PATH = filesConfig.get("assets_path", "assets")
+    ASSETS_PATH = resolve_path(filesConfig.get("assets_path", "assets"))
 
 
-# ==========================================
-# МЕНЕДЖЕР БАЗЫ ДАННЫХ (MySQL)
-# ==========================================
-class Database:
-    pool: aiomysql.Pool | None = None
-    _bot: commands.Bot | None = None
-
-    @classmethod
-    def bind(cls, bot: commands.Bot, owner_id: int) -> None:
-        cls._bot = bot
-        registered: set[int] | None = getattr(bot, "_shared_mysql_owners", None)
-        if registered is None:
-            registered = set()
-            setattr(bot, "_shared_mysql_owners", registered)
-        registered.add(owner_id)
-
-    @classmethod
-    def unbind(cls, owner_id: int) -> None:
-        if cls._bot is not None:
-            registered: set[int] | None = getattr(cls._bot, "_shared_mysql_owners", None)
-            if registered is not None:
-                registered.discard(owner_id)
+class WhitelistRepository:
+    @staticmethod
+    async def get_nick_owner(nick: str) -> int | None:
+        async with Database.acquire() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    "SELECT user_id FROM whitelist_applicants WHERE nick = %s LIMIT 1",
+                    (nick,),
+                )
+                row = await cur.fetchone()
+                if row and row.get("user_id") is not None:
+                    return int(row["user_id"])
+                return None
 
     @staticmethod
-    def _is_pool_closed(pool: aiomysql.Pool | None) -> bool:
-        if pool is None:
-            return True
-        return bool(getattr(pool, "closed", False) or getattr(pool, "_closed", False))
-
-    @classmethod
-    def _get_holder(cls):
-        return cls._bot if cls._bot is not None else cls
-
-    @classmethod
-    def _get_lock(cls) -> asyncio.Lock:
-        holder = cls._get_holder()
-        lock: asyncio.Lock | None = getattr(holder, "_shared_mysql_lock", None)
-        if lock is None:
-            lock = asyncio.Lock()
-            setattr(holder, "_shared_mysql_lock", lock)
-        return lock
-
-    @classmethod
-    async def init(cls) -> aiomysql.Pool:
-        holder = cls._get_holder()
-        pool: aiomysql.Pool | None = getattr(holder, "_shared_mysql_pool", None)
-        if not cls._is_pool_closed(pool):
-            cls.pool = pool
-            return pool
-
-        async with cls._get_lock():
-            pool = getattr(holder, "_shared_mysql_pool", None)
-            if cls._is_pool_closed(pool):
-                pool = await aiomysql.create_pool(
-                    host=Config.DB_HOST,
-                    port=Config.DB_PORT,
-                    user=Config.DB_USER,
-                    password=Config.DB_PASSWORD,
-                    db=Config.DB_NAME,
-                    autocommit=True,
-                    cursorclass=aiomysql.DictCursor,
-                    minsize=0,
-                    maxsize=5,
-                    pool_recycle=280,
-                    connect_timeout=10
-                )
-                setattr(holder, "_shared_mysql_pool", pool)
-            cls.pool = pool
-            return pool
-
-    @classmethod
-    @asynccontextmanager
-    async def acquire(cls):
-        pool = await cls.init()
-        async with pool.acquire() as conn:
-            await conn.ping(reconnect=True)
-            yield conn
-
-    @classmethod
-    async def close(cls, force: bool = False) -> None:
-        holder = cls._get_holder()
-        if cls._bot is not None and not force:
-            registered: set[int] | None = getattr(cls._bot, "_shared_mysql_owners", None)
-            if registered:
-                cls.pool = None
-                return
-
-        async with cls._get_lock():
-            if cls._bot is not None and not force:
-                registered = getattr(cls._bot, "_shared_mysql_owners", None)
-                if registered:
-                    cls.pool = None
-                    return
-
-            pool: aiomysql.Pool | None = getattr(holder, "_shared_mysql_pool", None)
-            setattr(holder, "_shared_mysql_pool", None)
-            cls.pool = None
-            if pool is not None and not cls._is_pool_closed(pool):
-                pool.close()
-                await pool.wait_closed()
-
-    @classmethod
-    async def save_application(cls, message_id: int, user_id: int, nick: str, raw_age: str, source_info: str, join_reason: str, bio_info: str):
-        async with cls.acquire() as conn:
+    async def save_player_info(
+        nick: str,
+        raw_age: str,
+        source_info: str,
+        join_reason: str,
+        bio_info: str,
+    ) -> None:
+        async with Database.acquire() as conn:
             async with conn.cursor() as cur:
-                # Сохранение/обновление в whitelist_applicants
-                await cur.execute(
-                    """
-                    INSERT INTO whitelist_applicants (message_id, user_id, nick)
-                    VALUES (%s, %s, %s)
-                    ON DUPLICATE KEY UPDATE user_id = VALUES(user_id), nick = VALUES(nick)
-                    """,
-                    (message_id, user_id, nick)
-                )
-
-                # Сохранение/обновление в player_info
                 await cur.execute(
                     """
                     INSERT INTO player_info (player, age, join_reason, source_info, bio, timestamp)
                     VALUES (%s, %s, %s, %s, %s, %s)
-                    ON DUPLICATE KEY UPDATE 
+                    ON DUPLICATE KEY UPDATE
                         age = VALUES(age),
                         join_reason = VALUES(join_reason),
                         source_info = VALUES(source_info),
                         bio = VALUES(bio),
                         timestamp = VALUES(timestamp)
                     """,
-                    (nick, raw_age, join_reason, source_info, bio_info, datetime.now().timestamp())
+                    (nick, raw_age, join_reason, source_info, bio_info, datetime.now().timestamp()),
                 )
 
-    @classmethod
-    async def get_application(cls, message_id: int) -> dict | None:
-        async with cls.acquire() as conn:
+    @staticmethod
+    async def approve_application(
+        message_id: int,
+        user_id: int,
+        nick: str,
+        raw_age: str,
+        source_info: str,
+        join_reason: str,
+        bio_info: str,
+    ) -> None:
+        async with Database.acquire() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    INSERT INTO whitelist_applicants (message_id, user_id, nick)
+                    VALUES (%s, %s, %s)
+                    ON DUPLICATE KEY UPDATE user_id = VALUES(user_id), nick = VALUES(nick)
+                    """,
+                    (message_id, user_id, nick),
+                )
+                await cur.execute(
+                    """
+                    INSERT INTO player_info (player, age, join_reason, source_info, bio, timestamp)
+                    VALUES (%s, %s, %s, %s, %s, %s)
+                    ON DUPLICATE KEY UPDATE
+                        age = VALUES(age),
+                        join_reason = VALUES(join_reason),
+                        source_info = VALUES(source_info),
+                        bio = VALUES(bio),
+                        timestamp = VALUES(timestamp)
+                    """,
+                    (nick, raw_age, join_reason, source_info, bio_info, datetime.now().timestamp()),
+                )
+
+    @staticmethod
+    async def delete_application(message_id: int) -> None:
+        async with Database.acquire() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    "DELETE FROM whitelist_applicants WHERE message_id = %s",
+                    (message_id,),
+                )
+
+    @staticmethod
+    async def get_application(message_id: int) -> dict | None:
+        async with Database.acquire() as conn:
             async with conn.cursor() as cur:
                 query = """
-                SELECT 
+                SELECT
                     w.message_id,
                     w.user_id,
                     w.nick,
@@ -210,32 +137,22 @@ class Database:
                 return await cur.fetchone()
 
 
-# ==========================================
-# ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ (RCON & UI)
-# ==========================================
-async def api_whitelist_add(minecraft_nick: str) -> bool:
-    """Отправляет POST-запрос к VesperBridge API на добавление никнейма в вайтлист."""
-    url = f"{Config.API_BASE_URL}/api/whitelist/add"
-    headers = {
-        "Authorization": f"Bearer {Config.API_TOKEN}",
-        "Content-Type": "application/json"
-    }
-    payload = {"username": minecraft_nick}
-
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.post(url, json=payload, headers=headers, timeout=aiohttp.ClientTimeout(total=5.0)) as response:
-                if response.status == 200:
-                    data = await response.json()
-                    print(f"[API] {minecraft_nick} обработан плагином: {data.get('status')}")
-                    return True
-                else:
-                    error_text = await response.text()
-                    print(f"[API Error] Сервер вернул код {response.status}: {error_text}")
-                    return False
-    except Exception as err:
-        print(f"[API Connection Error]: {err}")
+def hasModerationAccess(member: disnake.Member | disnake.User) -> bool:
+    if not isinstance(member, disnake.Member):
         return False
+    if member.guild_permissions.administrator:
+        return True
+    return any(role.id == Config.MODERATOR_ROLE_ID for role in member.roles)
+
+
+async def resolveGuildMember(guild: disnake.Guild, user_id: int) -> disnake.Member | None:
+    member = guild.get_member(user_id)
+    if member is not None:
+        return member
+    try:
+        return await guild.fetch_member(user_id)
+    except (disnake.NotFound, disnake.HTTPException):
+        return None
 
 
 def calculateAccountAge(createdAt: datetime) -> tuple[int, str]:
@@ -262,7 +179,7 @@ def createApplicationContainer(
     joinReason: str,
     bioInfo: str,
     accountAgeFormatted: str,
-    isAutoRejected: bool = False
+    isAutoRejected: bool = False,
 ) -> disnake.ui.Container:
     applicationDetails = (
         f"**Ваш никнейм в майнкрафте:**\n{minecraftNick}\n\n"
@@ -280,12 +197,12 @@ def createApplicationContainer(
     containerComponents = [
         disnake.ui.Section(
             disnake.ui.TextDisplay(content=contentMessage),
-            accessory=disnake.ui.Thumbnail(media=applicantUser.display_avatar.url)
+            accessory=disnake.ui.Thumbnail(media=applicantUser.display_avatar.url),
         ),
         disnake.ui.Separator(divider=True),
         disnake.ui.TextDisplay(content=applicationDetails),
         disnake.ui.Separator(divider=False),
-        disnake.ui.TextDisplay(content=f"-# Возраст аккаунта: {accountAgeFormatted}")
+        disnake.ui.TextDisplay(content=f"-# Возраст аккаунта: {accountAgeFormatted}"),
     ]
 
     if not isAutoRejected:
@@ -295,14 +212,14 @@ def createApplicationContainer(
                 disnake.ui.Button(
                     label="Принять",
                     style=disnake.ButtonStyle.green,
-                    custom_id="accept_button"
+                    custom_id="accept_button",
                 ),
                 disnake.ui.Button(
                     label="Отклонить",
                     style=disnake.ButtonStyle.red,
-                    custom_id="decline_button"
-                )
-            )
+                    custom_id="decline_button",
+                ),
+            ),
         ])
         accentColour = disnake.Colour(0xA49B59)
     else:
@@ -326,7 +243,6 @@ def _collectComponentTexts(components) -> list[str]:
 
 
 def extractApplicationFromMessage(message: disnake.Message) -> dict | None:
-    """Резервное извлечение данных заявки из компонентов сообщения, если запись отсутствует в БД."""
     texts = _collectComponentTexts(getattr(message, "components", None))
     if not texts:
         return None
@@ -364,13 +280,10 @@ def extractApplicationFromMessage(message: disnake.Message) -> dict | None:
         "age": age,
         "source_info": sourceInfo,
         "join_reason": joinReason,
-        "bio": bio
+        "bio": bio,
     }
 
 
-# ==========================================
-# МОДАЛЬНЫЕ ОКНА И КНОПКИ
-# ==========================================
 class RecruitementModal(disnake.ui.Modal):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
@@ -378,70 +291,102 @@ class RecruitementModal(disnake.ui.Modal):
             disnake.ui.TextInput(
                 label="Ваш никнейм в майнкрафте:",
                 custom_id="minecraftNick",
-                required=True
+                min_length=3,
+                max_length=16,
+                required=True,
             ),
             disnake.ui.TextInput(
                 label="Сколько вам полных лет?",
                 custom_id="userAge",
-                required=True
+                max_length=50,
+                required=True,
             ),
             disnake.ui.TextInput(
                 label="Откуда вы узнали о нашем сервере?",
                 custom_id="sourceInfo",
-                required=True
+                max_length=500,
+                required=True,
             ),
             disnake.ui.TextInput(
                 label="Чем вас заинтересовал наш сервер?",
                 style=disnake.TextInputStyle.long,
                 custom_id="joinReason",
-                required=True
+                max_length=1500,
+                required=True,
             ),
             disnake.ui.TextInput(
                 label="Расскажите о себе:",
                 style=disnake.TextInputStyle.long,
                 custom_id="bioInfo",
-                required=True
-            )
+                max_length=1500,
+                required=True,
+            ),
         ]
         super().__init__(
             title="Подать заявку в вайтлист",
             components=modalComponents,
-            custom_id="recruitementModal"
+            custom_id="recruitementModal",
         )
 
     async def callback(self, modalInteraction: disnake.ModalInteraction) -> None:
         await modalInteraction.response.defer(ephemeral=True)
 
         applicantMember = modalInteraction.author
-        minecraftNick = modalInteraction.text_values["minecraftNick"]
-        rawAge = modalInteraction.text_values["userAge"]
-        sourceInfo = modalInteraction.text_values["sourceInfo"]
-        joinReason = modalInteraction.text_values["joinReason"]
-        bioInfo = modalInteraction.text_values["bioInfo"]
+        minecraftNick = modalInteraction.text_values["minecraftNick"].strip()
+        rawAge = modalInteraction.text_values["userAge"].strip()
+        sourceInfo = modalInteraction.text_values["sourceInfo"].strip()
+        joinReason = modalInteraction.text_values["joinReason"].strip()
+        bioInfo = modalInteraction.text_values["bioInfo"].strip()
+
+        if not NICK_PATTERN.fullmatch(minecraftNick):
+            invalidEmbed = disnake.Embed(
+                color=0xFF0000,
+                title="Некорректный никнейм",
+                description="Никнейм Minecraft должен содержать от 3 до 16 символов (латинские буквы, цифры и `_`).",
+            )
+            await modalInteraction.followup.send(embed=invalidEmbed, ephemeral=True)
+            return
+
+        try:
+            existingOwnerId = await WhitelistRepository.get_nick_owner(minecraftNick)
+        except Exception as err:
+            logger.error("Ошибка проверки владельца ника %s: %s", minecraftNick, err)
+            existingOwnerId = None
+
+        if existingOwnerId is not None and existingOwnerId != applicantMember.id:
+            existingMember = await resolveGuildMember(modalInteraction.guild, existingOwnerId)
+            if existingMember is not None:
+                takenEmbed = disnake.Embed(
+                    color=0xFF0000,
+                    title="Никнейм уже занят",
+                    description="Этот никнейм уже привязан к другому участнику вайтлиста.",
+                )
+                await modalInteraction.followup.send(embed=takenEmbed, ephemeral=True)
+                return
 
         ageMatch = re.search(r"\d+", rawAge)
         parsedAge = int(ageMatch.group()) if ageMatch else None
 
-        # Установка ника и выдача начальной роли
-        try:
-            await applicantMember.edit(nick=minecraftNick)
-        except disnake.Forbidden:
-            pass
+        accountDays, accountAgeFormatted = calculateAccountAge(applicantMember.created_at)
+        isAutoRejected = accountDays <= 60 or (parsedAge is not None and parsedAge < 14)
 
-        pendingRole = modalInteraction.guild.get_role(Config.ROLE_APPLICATION_SUBMITTED)
-        if pendingRole:
-            await applicantMember.add_roles(pendingRole)
+        if not isAutoRejected:
+            try:
+                await applicantMember.edit(nick=minecraftNick)
+            except disnake.Forbidden:
+                pass
+
+            pendingRole = modalInteraction.guild.get_role(Config.ROLE_APPLICATION_SUBMITTED)
+            if pendingRole:
+                await applicantMember.add_roles(pendingRole)
 
         confirmEmbed = disnake.Embed(
             color=0x3474EB,
             title="Заявка успешно отправлена!",
-            description=f"{applicantMember.mention}, Вы успешно подали заявку в вайтлист!\nМы рассмотрим ее в ближайшее время."
+            description=f"{applicantMember.mention}, Вы успешно подали заявку в вайтлист!\nМы рассмотрим ее в ближайшее время.",
         )
         confirmEmbed.set_thumbnail(url=applicantMember.display_avatar.url)
         await modalInteraction.followup.send(embed=confirmEmbed, ephemeral=True)
-
-        accountDays, accountAgeFormatted = calculateAccountAge(applicantMember.created_at)
-        isAutoRejected = accountDays <= 60 or (parsedAge is not None and parsedAge < 14)
 
         reviewContainer = createApplicationContainer(
             applicantUser=applicantMember,
@@ -451,26 +396,33 @@ class RecruitementModal(disnake.ui.Modal):
             joinReason=joinReason,
             bioInfo=bioInfo,
             accountAgeFormatted=accountAgeFormatted,
-            isAutoRejected=isAutoRejected
+            isAutoRejected=isAutoRejected,
         )
 
         reviewChannel = modalInteraction.guild.get_channel(Config.REVIEW_CHANNEL_ID)
-        reviewMessage = await reviewChannel.send(components=[reviewContainer])
-
-        try:
-            await Database.save_application(
-                message_id=reviewMessage.id,
-                user_id=applicantMember.id,
-                nick=minecraftNick,
-                raw_age=rawAge,
-                source_info=sourceInfo,
-                join_reason=joinReason,
-                bio_info=bioInfo
+        if reviewChannel is not None:
+            roleMentions = (
+                [disnake.Object(id=int(Config.MODERATOR_ROLE_ID))]
+                if (not isAutoRejected and Config.MODERATOR_ROLE_ID)
+                else False
             )
-        except Exception as dbErr:
-            print(f"[Whitelist] Ошибка сохранения заявки {reviewMessage.id} в БД: {dbErr}")
+            await reviewChannel.send(
+                components=[reviewContainer],
+                allowed_mentions=disnake.AllowedMentions(everyone=False, users=True, roles=roleMentions),
+            )
 
-        if isAutoRejected:
+        if not isAutoRejected:
+            try:
+                await WhitelistRepository.save_player_info(
+                    nick=minecraftNick,
+                    raw_age=rawAge,
+                    source_info=sourceInfo,
+                    join_reason=joinReason,
+                    bio_info=bioInfo,
+                )
+            except Exception as dbErr:
+                logger.error("Ошибка сохранения анкеты игрока %s в БД: %s", minecraftNick, dbErr)
+        else:
             try:
                 await applicantMember.send("Ваша заявка была отклонена")
                 await applicantMember.ban(reason="Заявка в whitelist была отклонена автоматически")
@@ -483,7 +435,7 @@ class RecruitementSelectView(disnake.ui.View):
         super().__init__(timeout=None)
         self.bot = bot
 
-    @disnake.ui.button(label="Подать заявку", row=0, style=disnake.ButtonStyle.gray, emoji='📩', custom_id="WL_button")
+    @disnake.ui.button(label="Подать заявку", row=0, style=disnake.ButtonStyle.gray, emoji="📩", custom_id="WL_button")
     async def openApplicationModal(self, button: disnake.ui.Button, interaction: disnake.Interaction):
         submittedRole = interaction.guild.get_role(Config.ROLE_APPLICATION_SUBMITTED)
         whitelistedRole = interaction.guild.get_role(Config.ROLE_WHITELISTED)
@@ -492,7 +444,10 @@ class RecruitementSelectView(disnake.ui.View):
             errorEmbed = disnake.Embed(
                 color=0xFF0000,
                 title="Заявка не была отправлена",
-                description=f"{interaction.author.mention}, вы уже подали заявку в whitelist\n*Если вы хотите что-то дополнить или изменить в заявке, напишите в* <#1372989355970265270>"
+                description=(
+                    f"{interaction.author.mention}, вы уже подали заявку в whitelist\n"
+                    f"*Если вы хотите что-то дополнить или изменить в заявке, напишите в* <#{Config.HELP_CHANNEL_ID}>"
+                ),
             )
             errorEmbed.set_thumbnail(url=interaction.author.display_avatar.url)
             await interaction.response.send_message(embed=errorEmbed, ephemeral=True)
@@ -502,7 +457,7 @@ class RecruitementSelectView(disnake.ui.View):
             errorEmbed = disnake.Embed(
                 color=0xFF0000,
                 title="Заявка не была отправлена",
-                description=f"{interaction.author.mention}, вы уже находитесь в вайтлисте"
+                description=f"{interaction.author.mention}, вы уже находитесь в вайтлисте",
             )
             errorEmbed.set_thumbnail(url=interaction.author.display_avatar.url)
             await interaction.response.send_message(embed=errorEmbed, ephemeral=True)
@@ -518,40 +473,39 @@ class DecideView(disnake.ui.View):
 
     @disnake.ui.button(label="Принять", row=0, style=disnake.ButtonStyle.green, custom_id="accept_button")
     async def acceptApplication(self, button: disnake.ui.Button, interaction: disnake.Interaction):
-        await interaction.response.defer()
-
-        # Получаем данные заявки из MySQL (с резервным восстановлением из сообщения)
-        app_data = await Database.get_application(interaction.message.id)
-        if not app_data:
-            app_data = extractApplicationFromMessage(interaction.message)
-            if app_data:
-                try:
-                    await Database.save_application(
-                        message_id=interaction.message.id,
-                        user_id=app_data["user_id"],
-                        nick=app_data["nick"],
-                        raw_age=app_data["age"],
-                        source_info=app_data["source_info"],
-                        join_reason=app_data["join_reason"],
-                        bio_info=app_data["bio"]
-                    )
-                except Exception as dbErr:
-                    print(f"[Whitelist] Не удалось дозаписать заявку {interaction.message.id} в БД: {dbErr}")
-
-        if not app_data:
-            await interaction.followup.send("Заявка не найдена в базе данных.", ephemeral=True)
+        if not hasModerationAccess(interaction.author):
+            await interaction.response.send_message("У вас нет прав для рассмотрения заявок.", ephemeral=True)
             return
 
-        applicantId = app_data["user_id"]
-        minecraftNick = app_data["nick"]
+        await interaction.response.defer()
+
+        app_data = extractApplicationFromMessage(interaction.message)
+        if not app_data:
+            app_data = await WhitelistRepository.get_application(interaction.message.id)
+
+        if not app_data:
+            await interaction.followup.send("Заявка не найдена.", ephemeral=True)
+            return
+
+        applicantId = int(app_data["user_id"])
+        minecraftNick = str(app_data["nick"]).strip()
+
+        if not NICK_PATTERN.fullmatch(minecraftNick):
+            await interaction.followup.send(f"Некорректный формат ника `{minecraftNick}`.", ephemeral=True)
+            return
 
         guild = interaction.guild
-        targetGuildMember = guild.get_member(applicantId)
-        if targetGuildMember is None:
-            try:
-                targetGuildMember = await guild.fetch_member(applicantId)
-            except (disnake.NotFound, disnake.HTTPException):
-                targetGuildMember = None
+        existingOwnerId = await WhitelistRepository.get_nick_owner(minecraftNick)
+        if existingOwnerId is not None and existingOwnerId != applicantId:
+            ownerMember = await resolveGuildMember(guild, existingOwnerId)
+            if ownerMember is not None:
+                await interaction.followup.send(
+                    f"Ник `{minecraftNick}` уже привязан к активному участнику <@{existingOwnerId}>.",
+                    ephemeral=True,
+                )
+                return
+
+        targetGuildMember = await resolveGuildMember(guild, applicantId)
         targetUser = targetGuildMember or await self.bot.fetch_user(applicantId)
 
         applicationDetails = (
@@ -568,27 +522,37 @@ class DecideView(disnake.ui.View):
                     disnake.ui.TextDisplay(
                         content=f"## Заявка от {targetUser.display_name}\nUser: {targetUser.mention}"
                     ),
-                    accessory=disnake.ui.Thumbnail(media=targetUser.display_avatar.url)
+                    accessory=disnake.ui.Thumbnail(media=targetUser.display_avatar.url),
                 ),
                 disnake.ui.Separator(divider=True),
                 disnake.ui.TextDisplay(content=applicationDetails),
-                accent_colour=disnake.Colour(0xA45959)
+                accent_colour=disnake.Colour(0xA45959),
             )
             await interaction.message.edit(components=[leftContainer])
             return
 
-        # API запрос
+        await WhitelistRepository.approve_application(
+            message_id=interaction.message.id,
+            user_id=applicantId,
+            nick=minecraftNick,
+            raw_age=app_data.get("age") or "",
+            source_info=app_data.get("source_info") or "",
+            join_reason=app_data.get("join_reason") or "",
+            bio_info=app_data.get("bio") or "",
+        )
+
         apiSuccess = await api_whitelist_add(minecraftNick)
 
-        assetsPath = Config.ASSETS_PATH
-        serverLogo = disnake.File(f"{assetsPath}/LOGO.gif", filename="logo.gif")
+        logoFile = Config.ASSETS_PATH / "LOGO.gif"
+        serverLogo = disnake.File(str(logoFile), filename="logo.gif")
+        helpUrl = f"https://discord.com/channels/{Config.GUILD_ID}/{Config.HELP_CHANNEL_ID}"
 
         welcomeContainer = disnake.ui.Container(
             disnake.ui.Section(
                 disnake.ui.TextDisplay(
                     content=f"## Добро пожаловать на Vespera!\n<@{applicantId}>, ваша заявка на whitelist была успешно принята - мы рады видеть вас на нашем сервере"
                 ),
-                accessory=disnake.ui.Thumbnail(media="attachment://logo.gif")
+                accessory=disnake.ui.Thumbnail(media="attachment://logo.gif"),
             ),
             disnake.ui.Separator(divider=True),
             disnake.ui.TextDisplay(
@@ -612,7 +576,7 @@ class DecideView(disnake.ui.View):
                 disnake.ui.Button(
                     label="Вики",
                     style=disnake.ButtonStyle.url,
-                    url="https://wiki.vespera.fun/"
+                    url="https://wiki.vespera.fun/",
                 )
             ),
             disnake.ui.Separator(divider=True),
@@ -628,10 +592,10 @@ class DecideView(disnake.ui.View):
                     label="Помощь",
                     style=disnake.ButtonStyle.red,
                     emoji="🆘",
-                    url="https://discord.com/channels/947609711845462116/1372989355970265270"
+                    url=helpUrl,
                 )
             ),
-            accent_colour=disnake.Colour(0x59A46B)
+            accent_colour=disnake.Colour(0x59A46B),
         )
 
         try:
@@ -639,11 +603,10 @@ class DecideView(disnake.ui.View):
         except (disnake.Forbidden, disnake.HTTPException):
             pass
 
-        # Роли
         rolesToAdd = [guild.get_role(Config.ROLE_WHITELISTED)]
         rolesToRemove = [
             guild.get_role(Config.ROLE_UNVERIFIED),
-            guild.get_role(Config.ROLE_APPLICATION_SUBMITTED)
+            guild.get_role(Config.ROLE_APPLICATION_SUBMITTED),
         ]
         await targetGuildMember.add_roles(*[r for r in rolesToAdd if r])
         await targetGuildMember.remove_roles(*[r for r in rolesToRemove if r])
@@ -655,51 +618,38 @@ class DecideView(disnake.ui.View):
                 disnake.ui.TextDisplay(
                     content=f"## Заявка от {targetGuildMember.display_name}\nUser: {targetGuildMember.mention}"
                 ),
-                accessory=disnake.ui.Thumbnail(media=targetGuildMember.display_avatar.url)
+                accessory=disnake.ui.Thumbnail(media=targetGuildMember.display_avatar.url),
             ),
             disnake.ui.Separator(divider=True),
             disnake.ui.TextDisplay(content=applicationDetails),
-            accent_colour=accentColour
+            accent_colour=accentColour,
         )
 
         await interaction.message.edit(components=[acceptedContainer])
 
     @disnake.ui.button(label="Отклонить", row=0, style=disnake.ButtonStyle.red, custom_id="decline_button")
     async def declineApplication(self, button: disnake.ui.Button, interaction: disnake.Interaction):
-        await interaction.response.defer()
-
-        # Получаем данные заявки из MySQL (с резервным восстановлением из сообщения)
-        app_data = await Database.get_application(interaction.message.id)
-        if not app_data:
-            app_data = extractApplicationFromMessage(interaction.message)
-            if app_data:
-                try:
-                    await Database.save_application(
-                        message_id=interaction.message.id,
-                        user_id=app_data["user_id"],
-                        nick=app_data["nick"],
-                        raw_age=app_data["age"],
-                        source_info=app_data["source_info"],
-                        join_reason=app_data["join_reason"],
-                        bio_info=app_data["bio"]
-                    )
-                except Exception as dbErr:
-                    print(f"[Whitelist] Не удалось дозаписать заявку {interaction.message.id} в БД: {dbErr}")
-
-        if not app_data:
-            await interaction.followup.send("Заявка не найдена в базе данных.", ephemeral=True)
+        if not hasModerationAccess(interaction.author):
+            await interaction.response.send_message("У вас нет прав для рассмотрения заявок.", ephemeral=True)
             return
 
-        applicantId = app_data["user_id"]
-        minecraftNick = app_data["nick"]
+        await interaction.response.defer()
+
+        app_data = extractApplicationFromMessage(interaction.message)
+        if not app_data:
+            app_data = await WhitelistRepository.get_application(interaction.message.id)
+
+        if not app_data:
+            await interaction.followup.send("Заявка не найдена.", ephemeral=True)
+            return
+
+        await WhitelistRepository.delete_application(interaction.message.id)
+
+        applicantId = int(app_data["user_id"])
+        minecraftNick = str(app_data["nick"]).strip()
 
         guild = interaction.guild
-        targetGuildMember = guild.get_member(applicantId)
-        if targetGuildMember is None:
-            try:
-                targetGuildMember = await guild.fetch_member(applicantId)
-            except (disnake.NotFound, disnake.HTTPException):
-                targetGuildMember = None
+        targetGuildMember = await resolveGuildMember(guild, applicantId)
         targetUser = targetGuildMember or await self.bot.fetch_user(applicantId)
 
         applicationDetails = (
@@ -715,11 +665,11 @@ class DecideView(disnake.ui.View):
                 disnake.ui.TextDisplay(
                     content=f"## Заявка от {targetUser.display_name}\nUser: {targetUser.mention}"
                 ),
-                accessory=disnake.ui.Thumbnail(media=targetUser.display_avatar.url)
+                accessory=disnake.ui.Thumbnail(media=targetUser.display_avatar.url),
             ),
             disnake.ui.Separator(divider=True),
             disnake.ui.TextDisplay(content=applicationDetails),
-            accent_colour=disnake.Colour(0xA45959)
+            accent_colour=disnake.Colour(0xA45959),
         )
 
         await interaction.message.edit(components=[declinedContainer])
@@ -732,9 +682,6 @@ class DecideView(disnake.ui.View):
                 pass
 
 
-# ==========================================
-# ОСНОВНОЙ COG
-# ==========================================
 class Recruitement(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
@@ -742,14 +689,12 @@ class Recruitement(commands.Cog):
         Database.bind(bot, id(self))
 
     async def cog_load(self):
-        # Инициализация пула соединений с БД при загрузке cog
         try:
             await Database.init()
         except Exception as err:
-            print(f"[Whitelist] Не удалось инициализировать пул БД при загрузке (повтор при запросе): {err}")
+            logger.warning("Не удалось инициализировать пул БД при загрузке: %s", err)
 
     def cog_unload(self):
-        # Закрытие пула при выгрузке cog (в disnake cog_unload синхронный)
         Database.unbind(id(self))
         try:
             loop = asyncio.get_running_loop()
@@ -763,15 +708,15 @@ class Recruitement(commands.Cog):
             await ctx.send("У вас нет прав для выполнения этой команды.", ephemeral=True)
             return
 
-        assetsPath = Config.ASSETS_PATH
-        serverLogo = disnake.File(f"{assetsPath}/LOGO.gif", filename="logo.gif")
+        logoFile = Config.ASSETS_PATH / "LOGO.gif"
+        serverLogo = disnake.File(str(logoFile), filename="logo.gif")
 
         whitelistContainer = disnake.ui.Container(
             disnake.ui.Section(
                 disnake.ui.TextDisplay(
-                    content=f"## Подать заявку в Whitelist\nПри нажатии на кнопку в конце сообщения,\nвы откроете форму для вашей заявки"
+                    content="## Подать заявку в Whitelist\nПри нажатии на кнопку в конце сообщения,\nвы откроете форму для вашей заявки"
                 ),
-                accessory=disnake.ui.Thumbnail(media="attachment://logo.gif")
+                accessory=disnake.ui.Thumbnail(media="attachment://logo.gif"),
             ),
             disnake.ui.Separator(divider=True),
             disnake.ui.TextDisplay(
@@ -790,10 +735,10 @@ class Recruitement(commands.Cog):
                     label="Подать заявку",
                     style=disnake.ButtonStyle.green,
                     custom_id="WL_button",
-                    emoji="📩"
+                    emoji="📩",
                 )
             ),
-            accent_colour=disnake.Colour(0x4F3D74)
+            accent_colour=disnake.Colour(0x4F3D74),
         )
 
         await ctx.send(file=serverLogo, components=[whitelistContainer])
@@ -808,4 +753,4 @@ class Recruitement(commands.Cog):
 
 def setup(bot: commands.Bot):
     bot.add_cog(Recruitement(bot))
-    print("cog: Whitelist.py загружен")
+    logger.info("Модуль Whitelist загружен")

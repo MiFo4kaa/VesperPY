@@ -28,6 +28,7 @@ api:
 
 whitelist:
   review_channel_id: 00000000000000000
+  help_channel_id: 00000000000000000
   roles:
     application_submitted: 00000000000000000
     whitelisted: 00000000000000000
