@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 import re
@@ -61,32 +62,106 @@ class Config:
 # МЕНЕДЖЕР БАЗЫ ДАННЫХ (MySQL)
 # ==========================================
 class Database:
-    pool: aiomysql.Pool = None
+    pool: aiomysql.Pool | None = None
+    _bot: commands.Bot | None = None
 
     @classmethod
-    async def init(cls):
-        if cls.pool is None:
-            cls.pool = await aiomysql.create_pool(
-                host=Config.DB_HOST,
-                port=Config.DB_PORT,
-                user=Config.DB_USER,
-                password=Config.DB_PASSWORD,
-                db=Config.DB_NAME,
-                autocommit=True,
-                cursorclass=aiomysql.DictCursor,
-                minsize=1,
-                maxsize=10
-            )
+    def bind(cls, bot: commands.Bot, owner_id: int) -> None:
+        cls._bot = bot
+        registered: set[int] | None = getattr(bot, "_shared_mysql_owners", None)
+        if registered is None:
+            registered = set()
+            setattr(bot, "_shared_mysql_owners", registered)
+        registered.add(owner_id)
 
     @classmethod
-    async def close(cls):
-        if cls.pool:
-            cls.pool.close()
-            await cls.pool.wait_closed()
+    def unbind(cls, owner_id: int) -> None:
+        if cls._bot is not None:
+            registered: set[int] | None = getattr(cls._bot, "_shared_mysql_owners", None)
+            if registered is not None:
+                registered.discard(owner_id)
+
+    @staticmethod
+    def _is_pool_closed(pool: aiomysql.Pool | None) -> bool:
+        if pool is None:
+            return True
+        return bool(getattr(pool, "closed", False) or getattr(pool, "_closed", False))
+
+    @classmethod
+    def _get_holder(cls):
+        return cls._bot if cls._bot is not None else cls
+
+    @classmethod
+    def _get_lock(cls) -> asyncio.Lock:
+        holder = cls._get_holder()
+        lock: asyncio.Lock | None = getattr(holder, "_shared_mysql_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            setattr(holder, "_shared_mysql_lock", lock)
+        return lock
+
+    @classmethod
+    async def init(cls) -> aiomysql.Pool:
+        holder = cls._get_holder()
+        pool: aiomysql.Pool | None = getattr(holder, "_shared_mysql_pool", None)
+        if not cls._is_pool_closed(pool):
+            cls.pool = pool
+            return pool
+
+        async with cls._get_lock():
+            pool = getattr(holder, "_shared_mysql_pool", None)
+            if cls._is_pool_closed(pool):
+                pool = await aiomysql.create_pool(
+                    host=Config.DB_HOST,
+                    port=Config.DB_PORT,
+                    user=Config.DB_USER,
+                    password=Config.DB_PASSWORD,
+                    db=Config.DB_NAME,
+                    autocommit=True,
+                    cursorclass=aiomysql.DictCursor,
+                    minsize=0,
+                    maxsize=5,
+                    pool_recycle=280,
+                    connect_timeout=10
+                )
+                setattr(holder, "_shared_mysql_pool", pool)
+            cls.pool = pool
+            return pool
+
+    @classmethod
+    @asynccontextmanager
+    async def acquire(cls):
+        pool = await cls.init()
+        async with pool.acquire() as conn:
+            await conn.ping(reconnect=True)
+            yield conn
+
+    @classmethod
+    async def close(cls, force: bool = False) -> None:
+        holder = cls._get_holder()
+        if cls._bot is not None and not force:
+            registered: set[int] | None = getattr(cls._bot, "_shared_mysql_owners", None)
+            if registered:
+                cls.pool = None
+                return
+
+        async with cls._get_lock():
+            if cls._bot is not None and not force:
+                registered = getattr(cls._bot, "_shared_mysql_owners", None)
+                if registered:
+                    cls.pool = None
+                    return
+
+            pool: aiomysql.Pool | None = getattr(holder, "_shared_mysql_pool", None)
+            setattr(holder, "_shared_mysql_pool", None)
+            cls.pool = None
+            if pool is not None and not cls._is_pool_closed(pool):
+                pool.close()
+                await pool.wait_closed()
 
     @classmethod
     async def save_application(cls, message_id: int, user_id: int, nick: str, raw_age: str, source_info: str, join_reason: str, bio_info: str):
-        async with cls.pool.acquire() as conn:
+        async with cls.acquire() as conn:
             async with conn.cursor() as cur:
                 # Сохранение/обновление в whitelist_applicants
                 await cur.execute(
@@ -115,7 +190,7 @@ class Database:
 
     @classmethod
     async def get_application(cls, message_id: int) -> dict | None:
-        async with cls.pool.acquire() as conn:
+        async with cls.acquire() as conn:
             async with conn.cursor() as cur:
                 query = """
                 SELECT 
@@ -236,6 +311,63 @@ def createApplicationContainer(
     return disnake.ui.Container(*containerComponents, accent_colour=accentColour)
 
 
+def _collectComponentTexts(components) -> list[str]:
+    texts: list[str] = []
+    for comp in components or []:
+        content = getattr(comp, "content", None)
+        if isinstance(content, str) and content:
+            texts.append(content)
+        nested = getattr(comp, "children", None)
+        if nested is None:
+            nested = getattr(comp, "components", None)
+        if nested:
+            texts.extend(_collectComponentTexts(nested))
+    return texts
+
+
+def extractApplicationFromMessage(message: disnake.Message) -> dict | None:
+    """Резервное извлечение данных заявки из компонентов сообщения, если запись отсутствует в БД."""
+    texts = _collectComponentTexts(getattr(message, "components", None))
+    if not texts:
+        return None
+
+    fullText = "\n".join(texts)
+    userMatch = re.search(r"User:\s*<@!?(\d+)>", fullText)
+    if not userMatch:
+        return None
+
+    userId = int(userMatch.group(1))
+
+    detailsText = next((t for t in texts if "**Ваш никнейм в майнкрафте:**" in t), None)
+    if not detailsText:
+        return None
+
+    pattern = (
+        r"\*\*Ваш никнейм в майнкрафте:\*\*\n(.*?)"
+        r"\n\n\*\*Сколько вам полных лет\?\*\*\n(.*?)"
+        r"\n\n\*\*Откуда вы узнали о нашем сервере\?\*\*\n(.*?)"
+        r"\n\n\*\*Чем вас заинтересовал наш сервер\?\*\*\n(.*?)"
+        r"\n\n\*\*Расскажите о себе:\*\*\n?(.*)\Z"
+    )
+    match = re.search(pattern, detailsText.strip(), flags=re.DOTALL)
+    if not match:
+        return None
+
+    nick, age, sourceInfo, joinReason, bio = (g.strip() for g in match.groups())
+    if not nick:
+        return None
+
+    return {
+        "message_id": message.id,
+        "user_id": userId,
+        "nick": nick,
+        "age": age,
+        "source_info": sourceInfo,
+        "join_reason": joinReason,
+        "bio": bio
+    }
+
+
 # ==========================================
 # МОДАЛЬНЫЕ ОКНА И КНОПКИ
 # ==========================================
@@ -278,6 +410,8 @@ class RecruitementModal(disnake.ui.Modal):
         )
 
     async def callback(self, modalInteraction: disnake.ModalInteraction) -> None:
+        await modalInteraction.response.defer(ephemeral=True)
+
         applicantMember = modalInteraction.author
         minecraftNick = modalInteraction.text_values["minecraftNick"]
         rawAge = modalInteraction.text_values["userAge"]
@@ -304,7 +438,7 @@ class RecruitementModal(disnake.ui.Modal):
             description=f"{applicantMember.mention}, Вы успешно подали заявку в вайтлист!\nМы рассмотрим ее в ближайшее время."
         )
         confirmEmbed.set_thumbnail(url=applicantMember.display_avatar.url)
-        await modalInteraction.response.send_message(embed=confirmEmbed, ephemeral=True)
+        await modalInteraction.followup.send(embed=confirmEmbed, ephemeral=True)
 
         accountDays, accountAgeFormatted = calculateAccountAge(applicantMember.created_at)
         isAutoRejected = accountDays <= 60 or (parsedAge is not None and parsedAge < 14)
@@ -323,15 +457,18 @@ class RecruitementModal(disnake.ui.Modal):
         reviewChannel = modalInteraction.guild.get_channel(Config.REVIEW_CHANNEL_ID)
         reviewMessage = await reviewChannel.send(components=[reviewContainer])
 
-        await Database.save_application(
-            message_id=reviewMessage.id,
-            user_id=applicantMember.id,
-            nick=minecraftNick,
-            raw_age=rawAge,
-            source_info=sourceInfo,
-            join_reason=joinReason,
-            bio_info=bioInfo
-        )
+        try:
+            await Database.save_application(
+                message_id=reviewMessage.id,
+                user_id=applicantMember.id,
+                nick=minecraftNick,
+                raw_age=rawAge,
+                source_info=sourceInfo,
+                join_reason=joinReason,
+                bio_info=bioInfo
+            )
+        except Exception as dbErr:
+            print(f"[Whitelist] Ошибка сохранения заявки {reviewMessage.id} в БД: {dbErr}")
 
         if isAutoRejected:
             try:
@@ -383,8 +520,23 @@ class DecideView(disnake.ui.View):
     async def acceptApplication(self, button: disnake.ui.Button, interaction: disnake.Interaction):
         await interaction.response.defer()
 
-        # Получаем данные заявки из MySQL
+        # Получаем данные заявки из MySQL (с резервным восстановлением из сообщения)
         app_data = await Database.get_application(interaction.message.id)
+        if not app_data:
+            app_data = extractApplicationFromMessage(interaction.message)
+            if app_data:
+                try:
+                    await Database.save_application(
+                        message_id=interaction.message.id,
+                        user_id=app_data["user_id"],
+                        nick=app_data["nick"],
+                        raw_age=app_data["age"],
+                        source_info=app_data["source_info"],
+                        join_reason=app_data["join_reason"],
+                        bio_info=app_data["bio"]
+                    )
+                except Exception as dbErr:
+                    print(f"[Whitelist] Не удалось дозаписать заявку {interaction.message.id} в БД: {dbErr}")
 
         if not app_data:
             await interaction.followup.send("Заявка не найдена в базе данных.", ephemeral=True)
@@ -395,7 +547,12 @@ class DecideView(disnake.ui.View):
 
         guild = interaction.guild
         targetGuildMember = guild.get_member(applicantId)
-        targetUser = await self.bot.fetch_user(applicantId)
+        if targetGuildMember is None:
+            try:
+                targetGuildMember = await guild.fetch_member(applicantId)
+            except (disnake.NotFound, disnake.HTTPException):
+                targetGuildMember = None
+        targetUser = targetGuildMember or await self.bot.fetch_user(applicantId)
 
         applicationDetails = (
             f"**Ваш никнейм в майнкрафте:**\n{minecraftNick}\n\n"
@@ -511,8 +668,23 @@ class DecideView(disnake.ui.View):
     async def declineApplication(self, button: disnake.ui.Button, interaction: disnake.Interaction):
         await interaction.response.defer()
 
-        # Получаем данные заявки из MySQL
+        # Получаем данные заявки из MySQL (с резервным восстановлением из сообщения)
         app_data = await Database.get_application(interaction.message.id)
+        if not app_data:
+            app_data = extractApplicationFromMessage(interaction.message)
+            if app_data:
+                try:
+                    await Database.save_application(
+                        message_id=interaction.message.id,
+                        user_id=app_data["user_id"],
+                        nick=app_data["nick"],
+                        raw_age=app_data["age"],
+                        source_info=app_data["source_info"],
+                        join_reason=app_data["join_reason"],
+                        bio_info=app_data["bio"]
+                    )
+                except Exception as dbErr:
+                    print(f"[Whitelist] Не удалось дозаписать заявку {interaction.message.id} в БД: {dbErr}")
 
         if not app_data:
             await interaction.followup.send("Заявка не найдена в базе данных.", ephemeral=True)
@@ -523,7 +695,12 @@ class DecideView(disnake.ui.View):
 
         guild = interaction.guild
         targetGuildMember = guild.get_member(applicantId)
-        targetUser = await self.bot.fetch_user(applicantId)
+        if targetGuildMember is None:
+            try:
+                targetGuildMember = await guild.fetch_member(applicantId)
+            except (disnake.NotFound, disnake.HTTPException):
+                targetGuildMember = None
+        targetUser = targetGuildMember or await self.bot.fetch_user(applicantId)
 
         applicationDetails = (
             f"**Ваш никнейм в майнкрафте:**\n{minecraftNick}\n\n"
@@ -562,14 +739,23 @@ class Recruitement(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         self.persistentViewsRegistered = False
+        Database.bind(bot, id(self))
 
     async def cog_load(self):
         # Инициализация пула соединений с БД при загрузке cog
-        await Database.init()
+        try:
+            await Database.init()
+        except Exception as err:
+            print(f"[Whitelist] Не удалось инициализировать пул БД при загрузке (повтор при запросе): {err}")
 
-    async def cog_unload(self):
-        # Закрытие пула при выгрузке cog
-        await Database.close()
+    def cog_unload(self):
+        # Закрытие пула при выгрузке cog (в disnake cog_unload синхронный)
+        Database.unbind(id(self))
+        try:
+            loop = asyncio.get_running_loop()
+            loop.create_task(Database.close())
+        except RuntimeError:
+            pass
 
     @commands.slash_command(description="Создать форму для подачи заявок в вайтлист")
     async def whitelist(self, ctx: disnake.ApplicationCommandInteraction):

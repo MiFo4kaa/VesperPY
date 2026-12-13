@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import datetime, time, timezone
 from pathlib import Path
 
@@ -48,34 +49,107 @@ class Config:
 # МЕНЕДЖЕР БАЗЫ ДАННЫХ (MySQL)
 # ==========================================
 class Database:
-    pool: aiomysql.Pool = None
+    pool: aiomysql.Pool | None = None
+    _bot: commands.Bot | None = None
 
     @classmethod
-    async def init(cls):
-        if cls.pool is None:
-            cls.pool = await aiomysql.create_pool(
-                host=Config.DB_HOST,
-                port=Config.DB_PORT,
-                user=Config.DB_USER,
-                password=Config.DB_PASSWORD,
-                db=Config.DB_NAME,
-                autocommit=True,
-                cursorclass=aiomysql.DictCursor,
-                minsize=1,
-                maxsize=10
-            )
+    def bind(cls, bot: commands.Bot, owner_id: int) -> None:
+        cls._bot = bot
+        registered: set[int] | None = getattr(bot, "_shared_mysql_owners", None)
+        if registered is None:
+            registered = set()
+            setattr(bot, "_shared_mysql_owners", registered)
+        registered.add(owner_id)
 
     @classmethod
-    async def close(cls):
-        if cls.pool:
-            cls.pool.close()
-            await cls.pool.wait_closed()
+    def unbind(cls, owner_id: int) -> None:
+        if cls._bot is not None:
+            registered: set[int] | None = getattr(cls._bot, "_shared_mysql_owners", None)
+            if registered is not None:
+                registered.discard(owner_id)
+
+    @staticmethod
+    def _is_pool_closed(pool: aiomysql.Pool | None) -> bool:
+        if pool is None:
+            return True
+        return bool(getattr(pool, "closed", False) or getattr(pool, "_closed", False))
+
+    @classmethod
+    def _get_holder(cls):
+        return cls._bot if cls._bot is not None else cls
+
+    @classmethod
+    def _get_lock(cls) -> asyncio.Lock:
+        holder = cls._get_holder()
+        lock: asyncio.Lock | None = getattr(holder, "_shared_mysql_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            setattr(holder, "_shared_mysql_lock", lock)
+        return lock
+
+    @classmethod
+    async def init(cls) -> aiomysql.Pool:
+        holder = cls._get_holder()
+        pool: aiomysql.Pool | None = getattr(holder, "_shared_mysql_pool", None)
+        if not cls._is_pool_closed(pool):
+            cls.pool = pool
+            return pool
+
+        async with cls._get_lock():
+            pool = getattr(holder, "_shared_mysql_pool", None)
+            if cls._is_pool_closed(pool):
+                pool = await aiomysql.create_pool(
+                    host=Config.DB_HOST,
+                    port=Config.DB_PORT,
+                    user=Config.DB_USER,
+                    password=Config.DB_PASSWORD,
+                    db=Config.DB_NAME,
+                    autocommit=True,
+                    cursorclass=aiomysql.DictCursor,
+                    minsize=0,
+                    maxsize=5,
+                    pool_recycle=280,
+                    connect_timeout=10
+                )
+                setattr(holder, "_shared_mysql_pool", pool)
+            cls.pool = pool
+            return pool
+
+    @classmethod
+    @asynccontextmanager
+    async def acquire(cls):
+        pool = await cls.init()
+        async with pool.acquire() as conn:
+            await conn.ping(reconnect=True)
+            yield conn
+
+    @classmethod
+    async def close(cls, force: bool = False) -> None:
+        holder = cls._get_holder()
+        if cls._bot is not None and not force:
+            registered: set[int] | None = getattr(cls._bot, "_shared_mysql_owners", None)
+            if registered:
+                cls.pool = None
+                return
+
+        async with cls._get_lock():
+            if cls._bot is not None and not force:
+                registered = getattr(cls._bot, "_shared_mysql_owners", None)
+                if registered:
+                    cls.pool = None
+                    return
+
+            pool: aiomysql.Pool | None = getattr(holder, "_shared_mysql_pool", None)
+            setattr(holder, "_shared_mysql_pool", None)
             cls.pool = None
+            if pool is not None and not cls._is_pool_closed(pool):
+                pool.close()
+                await pool.wait_closed()
 
     @classmethod
     async def get_all_applicants(cls) -> list[dict]:
         """Получает всех пользователей из таблицы whitelist_applicants."""
-        async with cls.pool.acquire() as conn:
+        async with cls.acquire() as conn:
             async with conn.cursor() as cur:
                 await cur.execute("SELECT user_id, nick FROM whitelist_applicants")
                 return await cur.fetchall()
@@ -83,7 +157,7 @@ class Database:
     @classmethod
     async def remove_applicant(cls, user_id: int) -> int:
         """Удаляет пользователя по user_id из таблицы whitelist_applicants."""
-        async with cls.pool.acquire() as conn:
+        async with cls.acquire() as conn:
             async with conn.cursor() as cur:
                 await cur.execute("DELETE FROM whitelist_applicants WHERE user_id = %s", (user_id,))
                 return cur.rowcount
@@ -136,14 +210,24 @@ def buildAutoPurgeEmbed(discordUserId: int, minecraftNick: str, apiStatus: str |
 class UserWatchdog(commands.Cog):
     def __init__(self, botInstance: commands.Bot) -> None:
         self.botInstance = botInstance
-        self.dailyAuditTask.start()
+        Database.bind(botInstance, id(self))
 
     async def cog_load(self) -> None:
-        await Database.init()
+        try:
+            await Database.init()
+        except Exception as err:
+            print(f"[Uwatch] Не удалось инициализировать пул БД при загрузке (повтор при запросе): {err}")
+        if not self.dailyAuditTask.is_running():
+            self.dailyAuditTask.start()
 
-    async def cog_unload(self) -> None:
+    def cog_unload(self) -> None:
         self.dailyAuditTask.cancel()
-        await Database.close()
+        Database.unbind(id(self))
+        try:
+            loop = asyncio.get_running_loop()
+            loop.create_task(Database.close())
+        except RuntimeError:
+            pass
 
     # Запуск ровно в полночь по МСК (21:00 UTC)
     @tasks.loop(time=time(hour=21, minute=0, second=0, tzinfo=timezone.utc))
