@@ -1,34 +1,53 @@
-import os
-from pathlib import Path
-
-
-import yaml
+import logging
 import disnake
 from disnake.ext import commands
-import traceback
 
-intents = disnake.Intents.all()
-bot = commands.Bot(command_prefix="!", intents=intents)
+from core.config import BASE_DIR, load_main_config
+from core.database import Database
+from core.http import HttpClient
 
-def loadMainConfig() -> dict:
-    configPath = Path("config.yaml")
-    if not configPath.exists():
-        raise FileNotFoundError("Файл config.yaml не найден.")
-    with open(configPath, "r", encoding="utf-8") as fileStream:
-        return yaml.safe_load(fileStream) or {}
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("vesper.main")
 
-mainConfig = loadMainConfig()
 
-class Config:
-    BOT_TOKEN = mainConfig.get("bot_token")
+class VesperBot(commands.Bot):
+    async def close(self) -> None:
+        await HttpClient.close()
+        await Database.close(force=True)
+        await super().close()
 
-for file in os.listdir("./cogs"):
-    if file.endswith(".py"):
-        extensionName = f"cogs.{file[:-3]}"
-        try:
-            bot.load_extension(extensionName)
-        except Exception as e:
-            print(f"[ERROR] Не удалось загрузить {extensionName}:")
-            traceback.print_exc()
 
-bot.run(Config.BOT_TOKEN)
+intents = disnake.Intents.default()
+intents.members = True
+intents.message_content = True
+
+allowed_mentions = disnake.AllowedMentions(
+    everyone=False,
+    roles=False,
+    users=True,
+)
+
+bot = VesperBot(
+    command_prefix="!",
+    intents=intents,
+    allowed_mentions=allowed_mentions,
+)
+
+main_config = load_main_config()
+bot_token = main_config.get("bot_token")
+
+cogs_dir = BASE_DIR / "cogs"
+for cog_file in sorted(cogs_dir.glob("*.py")):
+    if cog_file.name.startswith("_"):
+        continue
+    extension_name = f"cogs.{cog_file.stem}"
+    try:
+        bot.load_extension(extension_name)
+    except Exception:
+        logger.exception("Не удалось загрузить расширение %s", extension_name)
+
+if __name__ == "__main__":
+    bot.run(bot_token)
