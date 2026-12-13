@@ -1,5 +1,11 @@
 config.yaml
 radio_config.yaml
 tickets_config.yaml
-cogs/__pycache__/
+disabled/
+cache/
+__pycache__/
+*/__pycache__/
+*.pyc
+venv/
 venv2/
+.venv/
