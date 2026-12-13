@@ -1,59 +1,52 @@
-import asyncio
-from collections import deque
+from collections import OrderedDict, deque
+import logging
 from pathlib import Path
 import re
 
 import disnake
 from disnake.ext import commands
-from openai import OpenAI
-import yaml
+from openai import AsyncOpenAI
 
+from core.config import load_main_config, parse_id_set, resolve_path
 
-# ==========================================
-# КОНФИГУРАЦИЯ
-# ==========================================
-def loadMainConfig() -> dict:
-    configPath = Path("config.yaml")
-    if not configPath.exists():
-        raise FileNotFoundError("Файл config.yaml не найден.")
-    with open(configPath, "r", encoding="utf-8") as f:
-        return yaml.safe_load(f) or {}
+logger = logging.getLogger("vesper.ai_chat")
 
-cogConfig = loadMainConfig().get("chating", {})
+mainConfig = load_main_config()
+cogConfig = mainConfig.get("chating", {})
+
 
 class Config:
     OPENROUTER_API_KEY = cogConfig.get("api_key", "")
     OPENROUTER_BASE_URL = cogConfig.get("base_url", "https://openrouter.ai/api/v1")
     MODEL_NAME = cogConfig.get("model_name", "minimax/minimax-m3:free")
-    MEMORY_LIMIT = cogConfig.get("memory_limit", 5)
-    SYSTEM_PROMPT_PATH = Path(cogConfig.get("system_prompt_path", "system_prompt.txt"))
-    DISABLED_CHANNEL_IDS: set[int] = set(cogConfig.get("disabled_channels", []))
+    MEMORY_LIMIT = int(cogConfig.get("memory_limit", 5))
+    MAX_TRACKED_SESSIONS = int(cogConfig.get("max_tracked_sessions", 500))
+    SYSTEM_PROMPT_PATH = resolve_path(cogConfig.get("system_prompt_path", "prompts/system_prompt.txt"))
+    DISABLED_CHANNEL_IDS: set[int] = parse_id_set(cogConfig.get("disabled_channels", []))
 
 
-# ==========================================
-# ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
-# ==========================================
 def loadSystemPrompt(filePath: Path) -> str:
     try:
         if filePath.exists():
             return filePath.read_text(encoding="utf-8").strip()
     except Exception as readError:
-        print(f"[Chating] Ошибка чтения системного промпта: {readError}")
+        logger.error("Ошибка чтения системного промпта: %s", readError)
     return ""
 
 
-# ==========================================
-# COG
-# ==========================================
 class Chating(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
-        self.apiClient = OpenAI(
+        self.apiClient = AsyncOpenAI(
             api_key=Config.OPENROUTER_API_KEY,
             base_url=Config.OPENROUTER_BASE_URL,
+            timeout=30.0,
         )
         self.systemPrompt = loadSystemPrompt(Config.SYSTEM_PROMPT_PATH)
-        self.userMemoryMap: dict[str | int, deque[dict[str, str]]] = {}
+        self.userMemoryMap: OrderedDict[str | int, deque[dict[str, str]]] = OrderedDict()
+
+    def cog_unload(self):
+        self.userMemoryMap.clear()
 
     def extractUserPrompt(self, messageContent: str, botId: int) -> str | None:
         mentionPatterns = (f"<@{botId}>", f"<@!{botId}>")
@@ -70,30 +63,47 @@ class Chating(commands.Cog):
     async def checkIsReplyToBot(self, message: disnake.Message, botId: int) -> bool:
         if not message.reference or not message.reference.message_id:
             return False
+        if message.author.id == botId:
+            return False
+
+        resolved = message.reference.resolved
+        if isinstance(resolved, disnake.Message):
+            return resolved.author.id == botId
+        if resolved is not None:
+            return False
+
+        cachedMessage = self.bot.get_message(message.reference.message_id)
+        if cachedMessage is not None:
+            return cachedMessage.author.id == botId
 
         try:
             referencedMessage = await message.channel.fetch_message(message.reference.message_id)
-            return (
-                referencedMessage.author.id == botId
-                and message.author.id != botId
-            )
+            return referencedMessage.author.id == botId
         except Exception:
             return False
 
+    def _getSessionMemory(self, sessionIdentifier: str | int) -> deque[dict[str, str]]:
+        if sessionIdentifier in self.userMemoryMap:
+            self.userMemoryMap.move_to_end(sessionIdentifier)
+            return self.userMemoryMap[sessionIdentifier]
+
+        while len(self.userMemoryMap) >= Config.MAX_TRACKED_SESSIONS:
+            self.userMemoryMap.popitem(last=False)
+
+        memoryQueue: deque[dict[str, str]] = deque(maxlen=Config.MEMORY_LIMIT)
+        self.userMemoryMap[sessionIdentifier] = memoryQueue
+        return memoryQueue
+
     async def generateAiResponse(self, messageHistory: list[dict[str, str]]) -> str:
-        currentLoop = asyncio.get_running_loop()
-        apiResponse = await currentLoop.run_in_executor(
-            None,
-            lambda: self.apiClient.chat.completions.create(
-                model=Config.MODEL_NAME,
-                messages=messageHistory,
-            ),
+        apiResponse = await self.apiClient.chat.completions.create(
+            model=Config.MODEL_NAME,
+            messages=messageHistory,
         )
 
         try:
-            generatedText = apiResponse.choices[0].message.content.strip()
+            generatedText = (apiResponse.choices[0].message.content or "").strip()
         except Exception:
-            generatedText = str(apiResponse)
+            generatedText = ""
 
         return generatedText or "Извините, я не смог ничего сгенерировать."
 
@@ -107,25 +117,24 @@ class Chating(commands.Cog):
         if not botUser or not rawContent:
             return
 
-        # Игнорируем сторонних ботов, но обрабатываем обычных игроков и Minecraft-вебхуки
         if message.author.bot and not message.webhook_id:
             return
 
         extractedPrompt = self.extractUserPrompt(rawContent, botUser.id)
 
-        # Если прямого обращения нет, проверяем ответ на сообщение бота
         if not extractedPrompt and await self.checkIsReplyToBot(message, botUser.id):
             extractedPrompt = rawContent
 
         if not extractedPrompt:
             return
 
-        sessionIdentifier = f"webhook_{message.webhook_id}" if message.webhook_id else message.author.id
-        if sessionIdentifier not in self.userMemoryMap:
-            self.userMemoryMap[sessionIdentifier] = deque(maxlen=Config.MEMORY_LIMIT)
+        if message.webhook_id:
+            sessionIdentifier: str | int = f"webhook_{message.webhook_id}_{message.author.display_name}"
+        else:
+            sessionIdentifier = message.author.id
 
-        activeUserMemory = self.userMemoryMap[sessionIdentifier]
-        activeUserMemory.append({"role": "user", "content": extractedPrompt})
+        activeUserMemory = self._getSessionMemory(sessionIdentifier)
+        activeUserMemory.append({"role": "user", "content": extractedPrompt[:2000]})
 
         conversationPayload: list[dict[str, str]] = []
         if self.systemPrompt:
@@ -135,12 +144,22 @@ class Chating(commands.Cog):
         try:
             async with message.channel.typing():
                 assistantReply = await self.generateAiResponse(conversationPayload)
-                activeUserMemory.append({"role": "assistant", "content": assistantReply})
-                await message.reply(assistantReply, mention_author=False)
+                trimmedReply = assistantReply[:2000]
+                activeUserMemory.append({"role": "assistant", "content": trimmedReply})
+                await message.reply(
+                    trimmedReply,
+                    mention_author=False,
+                    allowed_mentions=disnake.AllowedMentions.none(),
+                )
         except Exception as executionError:
-            await message.reply(f"Ошибка при обращении к ИИ: {executionError}", mention_author=False)
+            logger.error("Ошибка обращения к ИИ: %s", executionError)
+            await message.reply(
+                "Произошла ошибка при обращении к ИИ.",
+                mention_author=False,
+                allowed_mentions=disnake.AllowedMentions.none(),
+            )
 
 
 def setup(bot: commands.Bot):
     bot.add_cog(Chating(bot))
-    print("cog: AiChating.py загружен")
+    logger.info("Модуль AiChating загружен")
